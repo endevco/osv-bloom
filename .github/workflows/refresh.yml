@@ -57,24 +57,29 @@ jobs:
         # that guard, this keeps us from deploying a useless filter.
         run: |
           set -euo pipefail
-          entries=$(jq -r '.entry_count' _site/manifest.json)
-          if [ "$entries" -lt 1000 ]; then
-            echo "refusing to deploy: entry_count=$entries below floor (1000)"
-            exit 1
-          fi
+          for manifest in manifest.json manifest-v2.json; do
+            entries=$(jq -r '.entry_count' "_site/$manifest")
+            if [ "$entries" -lt 1000 ]; then
+              echo "refusing to deploy: $manifest entry_count=$entries below floor (1000)"
+              exit 1
+            fi
+          done
 
       - name: Summary
         run: |
           {
             echo "### osv-bloom refresh"
-            echo
-            jq -r '
-              "- built: \(.built_at_rfc3339)",
-              "- entries: \(.entry_count)",
-              "- advisories: \(.advisory_count)",
-              "- bloom: \(.bloom_byte_len) bytes (m=\(.bloom_m_bits), k=\(.bloom_k_hashes), target FPR=\(.target_fpr))",
-              "- set digest: \(.set_digest_sha256)"
-            ' _site/manifest.json
+            for manifest in manifest.json manifest-v2.json; do
+              echo
+              jq -r '
+                "#### format v\(.format_version)",
+                "- built: \(.built_at_rfc3339)",
+                "- entries: \(.entry_count)",
+                "- advisories: \(.advisory_count)",
+                "- bloom: \(.bloom_byte_len) bytes (m=\(.bloom_m_bits), k=\(.bloom_k_hashes), target FPR=\(.target_fpr))",
+                "- set digest: \(.set_digest_sha256)"
+              ' "_site/$manifest"
+            done
           } >> "$GITHUB_STEP_SUMMARY"
 
       # Orphan-commit + force-push so `gh-pages` always has exactly

@@ -1,6 +1,6 @@
 # osv-bloom
 
-A small, cron-refreshed bloom filter of `(npm package name, semver major bucket)` pairs drawn from OSV `MAL-*` advisories — the malicious-package archive at <https://osv-vulnerabilities.storage.googleapis.com/npm/all.zip>.
+A small, cron-refreshed bloom filter of `(npm package name, version key)` pairs drawn from OSV `MAL-*` advisories — the malicious-package archive at <https://osv-vulnerabilities.storage.googleapis.com/npm/all.zip>.
 
 Built so package managers (initially [aube](https://github.com/endevco/aube)) can probe every lockfile entry on every install for ~free, then escalate to OSV's live `/v1/querybatch` only on a bloom hit. False-positive rate is `0.1%`, so a typical lockfile of ~1000 packages will trigger zero or one live-API call per install in steady state.
 
@@ -10,12 +10,23 @@ Served via GitHub Pages — no binary artifacts live in git. The
 [`refresh` workflow](./.github/workflows/refresh.yml) rebuilds the
 filter every 10 minutes and re-deploys the site.
 
-- `filter.bin` — the bloom filter itself
-- `manifest.json` — params, timestamps, digests
+Two formats are published side by side from the same OSV snapshot:
+
+| format | filter | manifest | keys |
+|--------|--------|----------|------|
+| v2 (recommended) | `filter-v2.bin` | `manifest-v2.json` | exact version for listed versions, bucket for ranges |
+| v1 | `filter.bin` | `manifest.json` | bucket for everything |
+
+v1 flags every release in the same major as a malicious one, so a clean
+`debug@4.4.1` hits because `debug@4.4.2` was compromised. v2 keys
+`debug@4.4.2` by its exact version, so only that release hits. v1 stays
+published unchanged for readers that only understand it.
 
 URLs (CDN-cached, `If-None-Match` for change detection):
 
 ```
+https://endevco.github.io/osv-bloom/filter-v2.bin
+https://endevco.github.io/osv-bloom/manifest-v2.json
 https://endevco.github.io/osv-bloom/filter.bin
 https://endevco.github.io/osv-bloom/manifest.json
 ```
@@ -28,15 +39,20 @@ osv-bloom = { git = "https://github.com/endevco/osv-bloom" }
 ```
 
 ```rust
-use osv_bloom::{Bloom, bucket};
+use osv_bloom::Bloom;
 
-let bytes = std::fs::read("filter.bin")?;
+let bytes = std::fs::read("filter-v2.bin")?;
 let bloom = Bloom::decode(&bytes)?;
 
-if bloom.contains("evil-pkg", &bucket(1, 0)) {
+// evil-pkg@1.2.3; pass the prerelease (e.g. "beta.1") as the last argument
+if bloom.contains_version("evil-pkg", 1, 2, 3, "") {
     // probable hit — escalate to OSV live API for the exact (name, version)
 }
 ```
+
+`contains_version` probes every key that can cover the version in the
+filter's format (exact key on v2, bucket, wildcard), so the same call
+works on v1 and v2 files.
 
 ## Refresh cadence
 
@@ -52,6 +68,27 @@ For staleness monitoring, consumers can compare `manifest.newest_mal_modified` (
 
 ## Key encoding
 
+### v2 (`filter-v2.bin`)
+
+For each `affected[]` in a `MAL-*.json` with `package.ecosystem == "npm"`, emit the union of:
+
+1. For each entry of `affected.versions[]`:
+   - strict semver (after trimming and dropping a leading `v`) → the exact key `"=<major>.<minor>.<patch>[-<prerelease>]"`, e.g. `"=4.4.2"`. Build metadata is dropped, as npm drops it on publish.
+   - parses only leniently (`"1.2"`, `"1.2.3.4"`) → that version's bucket.
+   - does not parse → `"*"`.
+2. For each `affected.ranges[]`, every bucket from the lowest `introduced` to the highest `fixed` / `last_affected`, inclusive. The `fixed` version's bucket is kept because its prereleases sort below it and so are inside the range. The range is keyed `"*"` instead when:
+   - it is not `SEMVER` or `ECOSYSTEM` (e.g. `GIT`),
+   - `introduced` is `"0"`, or any event version does not parse,
+   - it has more `introduced` than closing events (open-ended),
+   - it crosses from `0.x` into `1.x`+ (the `0.x` minors have no upper bound), or spans more than 64 buckets.
+3. If neither produced a key, `"*"`.
+
+A reader probes three keys per `(name, version)`: the exact key, the bucket, and `"*"`. Any hit is a probable match. So every listed version hits through its exact key, every version in a range through its bucket or `"*"`, and other releases of a package whose advisories only list versions miss.
+
+Unlike v1, v2 reads ranges even when `versions[]` is set (OSV counts a version as affected if either matches), and keys open-ended ranges such as `introduced: "1.2.2"` with no `fixed` as `"*"`, where v1 only flagged the `introduced` major.
+
+### v1 (`filter.bin`)
+
 For each `affected[]` in a `MAL-*.json`:
 
 1. Skip if `package.ecosystem != "npm"`.
@@ -59,10 +96,14 @@ For each `affected[]` in a `MAL-*.json`:
 3. Else walk `affected.ranges[].events[]`:
    - `introduced: "0"` → emit the wildcard bucket `"*"` (matches any version of this package).
    - `introduced: "<semver>"` → emit that version's bucket.
-   - `fixed` / `last_affected` → emit that bucket too (defensive).
+   - `last_affected` → emit that bucket too (defensive).
 4. If nothing parsed, emit `"*"`.
 
-Bucket encoding:
+A reader probes two keys per `(name, version)`: the bucket and `"*"`.
+
+### Buckets
+
+Bucket encoding (both formats):
 
 | version            | bucket |
 |--------------------|--------|
@@ -74,14 +115,14 @@ Bucket encoding:
 
 Pre-1.0 packages bucket by `0.<minor>` because semver allows breaking changes between minors below 1.0 — bucketing by `0` alone would false-positive every install of any 0.x package that ever had a vuln.
 
-## Wire format (v1)
+## Wire format (v1 and v2)
 
-Little-endian. 64-byte header + bitset.
+Little-endian. 64-byte header + bitset. v1 and v2 share the layout and the seed; only the `format_version` field and the inserted keys differ.
 
 ```text
 offset  size  field
 0       4     magic = b"OSVB"
-4       4     format_version (u32) = 1
+4       4     format_version (u32) = 1 or 2
 8       8     m  (u64) — bit count
 16      4     k  (u32) — hash count
 20      4     n  (u32) — entries inserted
@@ -90,23 +131,26 @@ offset  size  field
 64      ceil(m/8)  bitset (LE bit order: bit i of byte j is mask `1 << (i % 8)`, byte j = i / 8)
 ```
 
-Hashing: keyed BLAKE3 over `name || 0x00 || bucket`. The 32-byte digest is split into `h1 = u64::from_le_bytes(d[0..8])` and `h2 = u64::from_le_bytes(d[8..16])`. Bit indices are `(h1 + i*h2) mod m` for `i in 0..k` ([Kirsch–Mitzenmacher double hashing](https://www.eecs.harvard.edu/~michaelm/postscripts/rsa2008.pdf)).
+Hashing: keyed BLAKE3 over `name || 0x00 || key`, where `key` is a bucket, `"*"`, or (v2) an exact key. The 32-byte digest is split into `h1 = u64::from_le_bytes(d[0..8])` and `h2 = u64::from_le_bytes(d[8..16])`. Bit indices are `(h1 + i*h2) mod m` for `i in 0..k` ([Kirsch–Mitzenmacher double hashing](https://www.eecs.harvard.edu/~michaelm/postscripts/rsa2008.pdf)).
 
 The seed is deterministic and public (`blake3::hash(b"osv-bloom v1 deterministic seed")`); bloom hashing is not a cryptographic operation. If the seed ever needs to change, bump `format_version` — every deployed client has to refetch anyway.
 
 ## Output is deterministic
 
-For a given input set the bitset bytes are byte-identical across runs (constant seed + sorted-deduped entry list). Only the `built_at_unix_seconds` field inside the 64-byte header changes every run, so clients use `manifest.set_digest_sha256` — computed over the sorted entry set, timestamp-free — to decide whether to re-download.
+For a given input set the bitset bytes are byte-identical across runs (constant seed + sorted-deduped entry list). Only the `built_at_unix_seconds` field inside the 64-byte header changes every run, so clients use `manifest.set_digest_sha256` (or `manifest-v2.json`'s) — computed over the sorted entry set, timestamp-free — to decide whether to re-download.
 
 ## Sizing
 
-At the current OSV state (~212K MAL-* advisories, ~216K unique `(name, bucket)` pairs):
+Both formats target a `0.1%` false-positive rate per probed key. At the OSV state of 2026-12-16 (225,783 MAL-* advisories):
 
-- `m` ≈ 3.1M bits
-- `k` = 10
-- Filter size: ~380 KB
+| format | entries | `m` | `k` | size |
+|--------|---------|-----|-----|------|
+| v1 | 231,831 | 3.33M bits | 10 | 416,711 bytes |
+| v2 | 267,359 | 3.84M bits | 10 | 480,562 bytes |
 
-Doubles linearly with entry count. Headroom is fine — even a 1M-entry world is ~1.8 MB.
+v2 has more entries because a package with several listed versions gets one exact key per version instead of one bucket. A v2 reader probes three keys per package instead of two, so its per-package false-positive rate is about `0.3%` against `0.2%` for v1; in exchange, clean releases of once-compromised packages (`debug`, `chalk`, `axios`, ...) stop hitting at all.
+
+Size grows linearly with entry count. Headroom is fine — even a 1M-entry world is ~1.8 MB.
 
 ## Build locally
 
