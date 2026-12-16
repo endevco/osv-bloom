@@ -56,10 +56,11 @@ pub const MAGIC: &[u8; 4] = b"OSVB";
 pub const FORMAT_VERSION_V1: u32 = 1;
 /// Exact-version keys for explicitly listed versions, buckets for ranges.
 pub const FORMAT_VERSION_V2: u32 = 2;
-/// The newest format this crate builds and reads. `Bloom::new` and
-/// `Bloom::try_new` still build v1; pass this to
-/// `Bloom::try_new_with_format` for v2.
-pub const FORMAT_VERSION: u32 = FORMAT_VERSION_V2;
+/// The format `Bloom::new` and `Bloom::try_new` build. Stays 1 so code
+/// that labels those filters with it keeps labelling them correctly;
+/// build v2 with `Bloom::try_new_with_format(FORMAT_VERSION_V2, ..)`
+/// and label it with `Bloom::format_version`.
+pub const FORMAT_VERSION: u32 = FORMAT_VERSION_V1;
 pub const HEADER_LEN: usize = 64;
 
 /// Maximum `k` accepted by `decode`. Build path clamps to 32; decode

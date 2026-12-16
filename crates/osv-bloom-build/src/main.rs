@@ -105,8 +105,10 @@ struct Package {
 
 #[derive(Debug, Deserialize, Default)]
 struct Range {
-    /// `SEMVER`, `ECOSYSTEM` or `GIT`. Only v2 reads it.
-    #[serde(rename = "type", default)]
+    /// `SEMVER`, `ECOSYSTEM` or `GIT`. Only v2 reads it, and a value
+    /// that is not a string reads as empty (keyed by the wildcard)
+    /// rather than dropping the whole advisory from both formats.
+    #[serde(rename = "type", default, deserialize_with = "lenient_string")]
     kind: String,
     #[serde(default)]
     events: Vec<Event>,
@@ -116,11 +118,26 @@ struct Range {
 struct Event {
     #[serde(default)]
     introduced: Option<String>,
-    /// First unaffected version. Only v2 reads it.
-    #[serde(default)]
+    /// First unaffected version. Only v2 reads it, and a value that is
+    /// not a string reads as absent (leaving the range open, so keyed
+    /// by the wildcard) rather than dropping the whole advisory.
+    #[serde(default, deserialize_with = "lenient_opt_string")]
     fixed: Option<String>,
     #[serde(default)]
     last_affected: Option<String>,
+}
+
+/// A JSON string, or `""` for any other JSON value.
+fn lenient_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(lenient_opt_string(d)?.unwrap_or_default())
+}
+
+/// A JSON string, or `None` for any other JSON value.
+fn lenient_opt_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) => Some(s),
+        _ => None,
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -564,20 +581,26 @@ fn range_intervals(range: &Range) -> Option<Vec<(semver::Version, semver::Versio
 /// Parse a range event's version as semver after trimming, dropping a
 /// leading `v`, and padding `1` / `1.2` to three components. Anything
 /// else is `None`, so the range falls back to the wildcard.
+///
+/// Build metadata is dropped: it has no precedence, so keeping it
+/// would let `1.0.0+z` sort after `1.0.0+a` and break the
+/// closing-before-opening order at equal versions.
 fn full_version(version_str: &str) -> Option<semver::Version> {
     let trimmed = version_str.trim();
     let stripped = trimmed
         .strip_prefix('v')
         .or_else(|| trimmed.strip_prefix('V'))
         .unwrap_or(trimmed);
-    semver::Version::parse(stripped).ok().or_else(|| {
+    let mut version = semver::Version::parse(stripped).ok().or_else(|| {
         let padded = match stripped.bytes().filter(|&b| b == b'.').count() {
             0 => format!("{stripped}.0.0"),
             1 => format!("{stripped}.0"),
             _ => return None,
         };
         semver::Version::parse(&padded).ok()
-    })
+    })?;
+    version.build = semver::BuildMetadata::EMPTY;
+    Some(version)
 }
 
 /// The v2 exact key for a listed version, if it is strict semver after
@@ -867,6 +890,12 @@ mod tests {
         ]);
         let only_fixed = range(&[("fixed", "1.0.0")]);
         let same_version = range(&[("introduced", "1.0.0"), ("fixed", "1.0.0")]);
+        // Build metadata has no precedence, so this is the same tie.
+        let build_tie = range(&[
+            ("introduced", "1.0.0"),
+            ("fixed", "1.0.0+z"),
+            ("introduced", "1.0.0+a"),
+        ]);
         let wide = range(&[("introduced", "1.0.0"), ("fixed", "500.0.0")]);
         let bad = range(&[("introduced", "1.0.0"), ("fixed", "soon")]);
         let backwards = range(&[("introduced", "3.0.0"), ("fixed", "1.0.0")]);
@@ -879,6 +908,7 @@ mod tests {
             reopened_after_extra_fix,
             only_fixed,
             same_version,
+            build_tie,
             wide,
             bad,
             backwards,
@@ -902,6 +932,17 @@ mod tests {
             ])],
         );
         assert_eq!(v2(&aff), vec!["1", "5"]);
+    }
+
+    #[test]
+    fn odd_json_types_in_v2_only_fields_keep_the_advisory() {
+        let aff: Affected = serde_json::from_str(
+            r#"{"package":{"name":"evil","ecosystem":"npm"},"versions":["1.0.0"],
+                "ranges":[{"type":7,"events":[{"introduced":"2.0.0"},{"fixed":3}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(buckets_for(&aff), vec!["1"]);
+        assert_eq!(v2(&aff), vec!["*", "=1.0.0"]);
     }
 
     #[test]
