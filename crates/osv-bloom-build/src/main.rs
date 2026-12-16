@@ -121,11 +121,20 @@ struct Event {
     /// First unaffected version. Only v2 reads it. Kept as raw JSON so
     /// a value that is not a string neither drops the whole advisory
     /// from both formats nor goes unnoticed: v2 keys that range by the
-    /// wildcard.
-    #[serde(default)]
+    /// wildcard. A present `null` is `Some(Value::Null)`, not a
+    /// missing field.
+    #[serde(default, deserialize_with = "present_json")]
     fixed: Option<serde_json::Value>,
     #[serde(default)]
     last_affected: Option<String>,
+}
+
+/// Any JSON value, `null` included, as `Some`. Only a missing field
+/// (via `#[serde(default)]`) is `None`.
+fn present_json<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(d).map(Some)
 }
 
 /// A JSON string, or `""` for any other JSON value.
@@ -948,6 +957,11 @@ mod tests {
         // one close the range.
         let aff = parse(
             r#"[{"type":"SEMVER","events":[{"introduced":"2.0.0"},{"fixed":7},{"fixed":"2.5.0"}]}]"#,
+        );
+        assert_eq!(buckets_for(&aff), vec!["1"]);
+        assert_eq!(v2(&aff), vec!["*", "=1.0.0"]);
+        let aff = parse(
+            r#"[{"type":"SEMVER","events":[{"introduced":"2.0.0"},{"fixed":null},{"fixed":"2.5.0"}]}]"#,
         );
         assert_eq!(buckets_for(&aff), vec!["1"]);
         assert_eq!(v2(&aff), vec!["*", "=1.0.0"]);
