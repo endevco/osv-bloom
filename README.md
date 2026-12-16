@@ -76,10 +76,10 @@ For each `affected[]` in a `MAL-*.json` with `package.ecosystem == "npm"`, emit 
    - strict semver (after trimming and dropping a leading `v`) → the exact key `"=<major>.<minor>.<patch>[-<prerelease>]"`, e.g. `"=4.4.2"`. Build metadata is dropped, as npm drops it on publish.
    - parses only leniently (`"1.2"`, `"1.2.3.4"`) → that version's bucket.
    - does not parse → `"*"`.
-2. For each `affected.ranges[]`, every bucket from the lowest `introduced` to the highest `fixed` / `last_affected`, inclusive. The `fixed` version's bucket is kept because its prereleases sort below it and so are inside the range. The range is keyed `"*"` instead when:
+2. For each `affected.ranges[]`, sort its events by version and walk them as OSV evaluates a range: `introduced` opens an interval, `fixed` / `last_affected` closes it. Each closed interval adds every bucket from its `introduced` to its closing version, inclusive. The `fixed` version's bucket is kept because its prereleases sort below it and so are inside the range. The range is keyed `"*"` instead when:
    - it is not `SEMVER` or `ECOSYSTEM` (e.g. `GIT`),
    - `introduced` is `"0"`, or any event version does not parse,
-   - it has more `introduced` than closing events (open-ended),
+   - an interval is still open after the last event (affected up to the newest release), or none ever opens,
    - it crosses from `0.x` into `1.x`+ (the `0.x` minors have no upper bound), or spans more than 64 buckets.
 3. If neither produced a key, `"*"`.
 
