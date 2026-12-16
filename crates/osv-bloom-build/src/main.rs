@@ -118,25 +118,21 @@ struct Range {
 struct Event {
     #[serde(default)]
     introduced: Option<String>,
-    /// First unaffected version. Only v2 reads it, and a value that is
-    /// not a string reads as absent (leaving the range open, so keyed
-    /// by the wildcard) rather than dropping the whole advisory.
-    #[serde(default, deserialize_with = "lenient_opt_string")]
-    fixed: Option<String>,
+    /// First unaffected version. Only v2 reads it. Kept as raw JSON so
+    /// a value that is not a string neither drops the whole advisory
+    /// from both formats nor goes unnoticed: v2 keys that range by the
+    /// wildcard.
+    #[serde(default)]
+    fixed: Option<serde_json::Value>,
     #[serde(default)]
     last_affected: Option<String>,
 }
 
 /// A JSON string, or `""` for any other JSON value.
 fn lenient_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-    Ok(lenient_opt_string(d)?.unwrap_or_default())
-}
-
-/// A JSON string, or `None` for any other JSON value.
-fn lenient_opt_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     Ok(match serde_json::Value::deserialize(d)? {
-        serde_json::Value::String(s) => Some(s),
-        _ => None,
+        serde_json::Value::String(s) => s,
+        _ => String::new(),
     })
 }
 
@@ -555,7 +551,12 @@ fn range_intervals(range: &Range) -> Option<Vec<(semver::Version, semver::Versio
             }
             events.push((full_version(introduced)?, true));
         }
-        for close in [event.fixed.as_deref(), event.last_affected.as_deref()]
+        let fixed = match &event.fixed {
+            None => None,
+            Some(serde_json::Value::String(fixed)) => Some(fixed.as_str()),
+            Some(_) => return None,
+        };
+        for close in [fixed, event.last_affected.as_deref()]
             .into_iter()
             .flatten()
         {
@@ -792,7 +793,7 @@ mod tests {
                             ..Default::default()
                         },
                         "fixed" => Event {
-                            fixed: v,
+                            fixed: v.map(serde_json::Value::String),
                             ..Default::default()
                         },
                         "last_affected" => Event {
@@ -936,11 +937,25 @@ mod tests {
 
     #[test]
     fn odd_json_types_in_v2_only_fields_keep_the_advisory() {
-        let aff: Affected = serde_json::from_str(
-            r#"{"package":{"name":"evil","ecosystem":"npm"},"versions":["1.0.0"],
-                "ranges":[{"type":7,"events":[{"introduced":"2.0.0"},{"fixed":3}]}]}"#,
-        )
-        .unwrap();
+        let parse = |ranges: &str| -> Affected {
+            serde_json::from_str(&format!(
+                r#"{{"package":{{"name":"evil","ecosystem":"npm"}},"versions":["1.0.0"],
+                    "ranges":{ranges}}}"#
+            ))
+            .unwrap()
+        };
+        // A malformed `fixed` before a valid one must not let the valid
+        // one close the range.
+        let aff = parse(
+            r#"[{"type":"SEMVER","events":[{"introduced":"2.0.0"},{"fixed":7},{"fixed":"2.5.0"}]}]"#,
+        );
+        assert_eq!(buckets_for(&aff), vec!["1"]);
+        assert_eq!(v2(&aff), vec!["*", "=1.0.0"]);
+        // Without the malformed event the same range is bounded.
+        let aff =
+            parse(r#"[{"type":"SEMVER","events":[{"introduced":"2.0.0"},{"fixed":"2.5.0"}]}]"#);
+        assert_eq!(v2(&aff), vec!["2", "=1.0.0"]);
+        let aff = parse(r#"[{"type":7,"events":[{"introduced":"2.0.0"},{"fixed":"2.5.0"}]}]"#);
         assert_eq!(buckets_for(&aff), vec!["1"]);
         assert_eq!(v2(&aff), vec!["*", "=1.0.0"]);
     }
