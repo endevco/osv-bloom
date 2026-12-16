@@ -114,10 +114,14 @@ struct Range {
     events: Vec<Event>,
 }
 
+/// One range event. `introduced` and `last_affected` read a missing
+/// field as `None` and a present `null` as `Some(None)`: v1 treats both
+/// as absent (see [`Event::introduced`]), v2 keys a range with an
+/// explicit `null` by the wildcard.
 #[derive(Debug, Deserialize, Default)]
 struct Event {
-    #[serde(default)]
-    introduced: Option<String>,
+    #[serde(default, deserialize_with = "present_opt_string")]
+    introduced: Option<Option<String>>,
     /// First unaffected version. Only v2 reads it. Kept as raw JSON so
     /// a value that is not a string neither drops the whole advisory
     /// from both formats nor goes unnoticed: v2 keys that range by the
@@ -125,8 +129,34 @@ struct Event {
     /// missing field.
     #[serde(default, deserialize_with = "present_json")]
     fixed: Option<serde_json::Value>,
-    #[serde(default)]
-    last_affected: Option<String>,
+    #[serde(default, deserialize_with = "present_opt_string")]
+    last_affected: Option<Option<String>>,
+}
+
+impl Event {
+    /// `introduced` with a `null` read as absent, as v1 always has.
+    fn introduced(&self) -> Option<&str> {
+        self.introduced.as_ref()?.as_deref()
+    }
+
+    /// `last_affected` with a `null` read as absent, as v1 always has.
+    fn last_affected(&self) -> Option<&str> {
+        self.last_affected.as_ref()?.as_deref()
+    }
+
+    /// Whether `introduced` or `last_affected` is an explicit `null`.
+    fn has_null_bound(&self) -> bool {
+        matches!(self.introduced, Some(None)) || matches!(self.last_affected, Some(None))
+    }
+}
+
+/// A string or `null` as `Some`; a missing field (via
+/// `#[serde(default)]`) is `None`. Any other JSON type is still an
+/// error, as it was when these fields were plain `Option<String>`.
+fn present_opt_string<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
 }
 
 /// Any JSON value, `null` included, as `Some`. Only a missing field
@@ -439,7 +469,7 @@ fn buckets_for(affected: &Affected) -> Vec<String> {
     if out.is_empty() {
         for range in &affected.ranges {
             for event in &range.events {
-                if let Some(introduced) = event.introduced.as_deref() {
+                if let Some(introduced) = event.introduced() {
                     if introduced == "0" {
                         out.insert(WILDCARD_BUCKET.to_string());
                     } else if let Some(b) = bucket_of(introduced) {
@@ -452,7 +482,7 @@ fn buckets_for(affected: &Affected) -> Vec<String> {
                 // fixed: "2.0.0") inserting bucket "2" would produce
                 // a false-positive hit on a clean release. The
                 // `introduced` event covers the affected major.
-                if let Some(last) = event.last_affected.as_deref()
+                if let Some(last) = event.last_affected()
                     && let Some(b) = bucket_of(last)
                 {
                     out.insert(b);
@@ -554,7 +584,10 @@ fn range_intervals(range: &Range) -> Option<Vec<(semver::Version, semver::Versio
     // the same version.
     let mut events: Vec<(semver::Version, bool)> = Vec::new();
     for event in &range.events {
-        if let Some(introduced) = event.introduced.as_deref() {
+        if event.has_null_bound() {
+            return None;
+        }
+        if let Some(introduced) = event.introduced() {
             if introduced.trim() == "0" {
                 return None;
             }
@@ -565,10 +598,7 @@ fn range_intervals(range: &Range) -> Option<Vec<(semver::Version, semver::Versio
             Some(serde_json::Value::String(fixed)) => Some(fixed.as_str()),
             Some(_) => return None,
         };
-        for close in [fixed, event.last_affected.as_deref()]
-            .into_iter()
-            .flatten()
-        {
+        for close in [fixed, event.last_affected()].into_iter().flatten() {
             events.push((full_version(close)?, false));
         }
     }
@@ -798,7 +828,7 @@ mod tests {
                     let v = Some((*v).to_string());
                     match *kind {
                         "introduced" => Event {
-                            introduced: v,
+                            introduced: v.map(Some),
                             ..Default::default()
                         },
                         "fixed" => Event {
@@ -806,7 +836,7 @@ mod tests {
                             ..Default::default()
                         },
                         "last_affected" => Event {
-                            last_affected: v,
+                            last_affected: v.map(Some),
                             ..Default::default()
                         },
                         other => panic!("unknown event {other}"),
@@ -965,6 +995,13 @@ mod tests {
         );
         assert_eq!(buckets_for(&aff), vec!["1"]);
         assert_eq!(v2(&aff), vec!["*", "=1.0.0"]);
+        for extra in [r#"{"introduced":null}"#, r#"{"last_affected":null}"#] {
+            let aff = parse(&format!(
+                r#"[{{"type":"SEMVER","events":[{{"introduced":"2.0.0"}},{{"fixed":"2.5.0"}},{extra}]}}]"#
+            ));
+            assert_eq!(buckets_for(&aff), vec!["1"], "{extra}");
+            assert_eq!(v2(&aff), vec!["*", "=1.0.0"], "{extra}");
+        }
         // Without the malformed event the same range is bounded.
         let aff =
             parse(r#"[{"type":"SEMVER","events":[{"introduced":"2.0.0"},{"fixed":"2.5.0"}]}]"#);
@@ -1056,7 +1093,7 @@ mod tests {
             vec![Range {
                 kind: "SEMVER".into(),
                 events: vec![Event {
-                    introduced: Some("1.4.0".into()),
+                    introduced: Some(Some("1.4.0".into())),
                     ..Default::default()
                 }],
             }],
@@ -1072,7 +1109,7 @@ mod tests {
             vec![Range {
                 kind: "SEMVER".into(),
                 events: vec![Event {
-                    introduced: Some("0".into()),
+                    introduced: Some(Some("0".into())),
                     ..Default::default()
                 }],
             }],
@@ -1146,7 +1183,7 @@ mod tests {
             vec![Range {
                 kind: "SEMVER".into(),
                 events: vec![Event {
-                    introduced: Some("1.0.0".into()),
+                    introduced: Some(Some("1.0.0".into())),
                     ..Default::default()
                 }],
             }],
@@ -1196,11 +1233,11 @@ mod tests {
                 kind: "SEMVER".into(),
                 events: vec![
                     Event {
-                        introduced: Some("1.0.0".into()),
+                        introduced: Some(Some("1.0.0".into())),
                         ..Default::default()
                     },
                     Event {
-                        last_affected: Some("3.2.1".into()),
+                        last_affected: Some(Some("3.2.1".into())),
                         ..Default::default()
                     },
                 ],
