@@ -477,8 +477,9 @@ fn keys_v2(affected: &Affected) -> BTreeSet<String> {
     out
 }
 
-/// Add the v2 keys for one range: every bucket from the lowest
-/// `introduced` to the highest `fixed` / `last_affected`, inclusive.
+/// Add the v2 keys for one range: for each affected interval, every
+/// bucket from its `introduced` to its `fixed` / `last_affected`,
+/// inclusive.
 ///
 /// The `fixed` version's own bucket is included because its
 /// prereleases sort below it (`2.0.0-rc.1 < 2.0.0`) and so fall inside
@@ -487,58 +488,96 @@ fn keys_v2(affected: &Affected) -> BTreeSet<String> {
 ///
 /// - the range is not `SEMVER` or `ECOSYSTEM` (e.g. `GIT` commits),
 /// - an event's version does not parse, or `introduced` is `"0"`,
-/// - more ranges open than close (affected up to the newest release),
-/// - the range crosses from 0.x into 1.x+, where the 0.x minors have
+/// - the range is still open after its last event (affected up to the
+///   newest release), or never opens,
+/// - an interval crosses from 0.x into 1.x+, where the 0.x minors have
 ///   no upper bound to enumerate, or spans more than
 ///   [`MAX_RANGE_BUCKETS`] buckets.
 fn range_keys_v2(range: &Range, out: &mut BTreeSet<String>) {
-    let Some((lo, hi)) = range_bounds(range) else {
-        out.insert(WILDCARD_BUCKET.to_string());
-        return;
-    };
-    let buckets: Vec<String> = match (lo.0, hi.0) {
-        (0, 0) if hi.1 - lo.1 < MAX_RANGE_BUCKETS => (lo.1..=hi.1).map(|m| bucket(0, m)).collect(),
-        (1.., _) if hi.0 - lo.0 < MAX_RANGE_BUCKETS => {
-            (lo.0..=hi.0).map(|m| bucket(m, 0)).collect()
+    let keys = range_intervals(range).and_then(|intervals| {
+        let mut keys = Vec::new();
+        for (lo, hi) in intervals {
+            match (lo.major, hi.major) {
+                (0, 0) if hi.minor - lo.minor < MAX_RANGE_BUCKETS => {
+                    keys.extend((lo.minor..=hi.minor).map(|m| bucket(0, m)));
+                }
+                (1.., _) if hi.major - lo.major < MAX_RANGE_BUCKETS => {
+                    keys.extend((lo.major..=hi.major).map(|m| bucket(m, 0)));
+                }
+                _ => return None,
+            }
         }
-        _ => vec![WILDCARD_BUCKET.to_string()],
-    };
-    out.extend(buckets);
+        Some(keys)
+    });
+    match keys {
+        Some(keys) => out.extend(keys),
+        None => {
+            out.insert(WILDCARD_BUCKET.to_string());
+        }
+    }
 }
 
-/// `(major, minor)` of the lowest opening and highest closing event of
-/// a range, or `None` when the range has to be keyed by the wildcard
-/// (see [`range_keys_v2`]).
-fn range_bounds(range: &Range) -> Option<((u64, u64), (u64, u64))> {
+/// The closed `[introduced, fixed or last_affected]` intervals of a
+/// range, found the way OSV evaluates one: sort the events by version
+/// and walk them, opening on `introduced` and closing on `fixed` or
+/// `last_affected`. A closing event at the same version as an
+/// `introduced` sorts first, so that pair leaves the range open.
+/// `None` when the range has to be keyed by the wildcard (see
+/// [`range_keys_v2`]).
+fn range_intervals(range: &Range) -> Option<Vec<(semver::Version, semver::Version)>> {
     if !matches!(range.kind.as_str(), "SEMVER" | "ECOSYSTEM") {
         return None;
     }
-    let mut lo: Option<(u64, u64)> = None;
-    let mut hi: Option<(u64, u64)> = None;
-    let (mut opens, mut closes) = (0usize, 0usize);
+    // `false` sorts first: closing events before an `introduced` at
+    // the same version.
+    let mut events: Vec<(semver::Version, bool)> = Vec::new();
     for event in &range.events {
         if let Some(introduced) = event.introduced.as_deref() {
-            opens += 1;
             if introduced.trim() == "0" {
                 return None;
             }
-            let v = major_minor(introduced)?;
-            lo = Some(lo.map_or(v, |cur| cur.min(v)));
+            events.push((full_version(introduced)?, true));
         }
         for close in [event.fixed.as_deref(), event.last_affected.as_deref()]
             .into_iter()
             .flatten()
         {
-            closes += 1;
-            let v = major_minor(close)?;
-            hi = Some(hi.map_or(v, |cur| cur.max(v)));
+            events.push((full_version(close)?, false));
         }
     }
-    let (lo, hi) = (lo?, hi?);
-    if opens > closes || hi < lo {
+    events.sort();
+    let mut intervals = Vec::new();
+    let mut open: Option<semver::Version> = None;
+    for (version, introduces) in events {
+        if introduces {
+            open.get_or_insert(version);
+        } else if let Some(start) = open.take() {
+            intervals.push((start, version));
+        }
+    }
+    if open.is_some() || intervals.is_empty() {
         return None;
     }
-    Some((lo, hi))
+    Some(intervals)
+}
+
+/// Parse a range event's version as semver after trimming, dropping a
+/// leading `v`, and padding `1` / `1.2` to three components. Anything
+/// else is `None`, so the range falls back to the wildcard.
+fn full_version(version_str: &str) -> Option<semver::Version> {
+    let trimmed = version_str.trim();
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    semver::Version::parse(stripped).ok().or_else(|| {
+        let padded = match stripped.bytes().filter(|&b| b == b'.').count() {
+            0 => format!("{stripped}.0.0"),
+            1 => format!("{stripped}.0"),
+            _ => return None,
+        };
+        semver::Version::parse(&padded).ok()
+    })
 }
 
 /// The v2 exact key for a listed version, if it is strict semver after
@@ -819,14 +858,50 @@ mod tests {
             ("fixed", "1.1.0"),
             ("introduced", "2.0.0"),
         ]);
+        // Two closes and a later reopen: equal counts, still open.
+        let reopened_after_extra_fix = range(&[
+            ("introduced", "1.0.0"),
+            ("fixed", "1.5.0"),
+            ("fixed", "1.6.0"),
+            ("introduced", "2.0.0"),
+        ]);
+        let only_fixed = range(&[("fixed", "1.0.0")]);
+        let same_version = range(&[("introduced", "1.0.0"), ("fixed", "1.0.0")]);
         let wide = range(&[("introduced", "1.0.0"), ("fixed", "500.0.0")]);
         let bad = range(&[("introduced", "1.0.0"), ("fixed", "soon")]);
         let backwards = range(&[("introduced", "3.0.0"), ("fixed", "1.0.0")]);
         let mut git = range(&[("introduced", "1.0.0"), ("fixed", "1.1.0")]);
         git.kind = "GIT".into();
-        for r in [open, zero_to_one, reopened, wide, bad, backwards, git] {
+        for r in [
+            open,
+            zero_to_one,
+            reopened,
+            reopened_after_extra_fix,
+            only_fixed,
+            same_version,
+            wide,
+            bad,
+            backwards,
+            git,
+        ] {
             assert_eq!(v2(&affected("evil", &[], vec![r])), vec!["*"]);
         }
+    }
+
+    #[test]
+    fn keys_v2_walks_events_in_version_order() {
+        // Out of order in the file, two closed intervals once sorted.
+        let aff = affected(
+            "evil",
+            &[],
+            vec![range(&[
+                ("fixed", "5.1.0"),
+                ("introduced", "1.2.0"),
+                ("introduced", "5.0.0"),
+                ("fixed", "1.3.0"),
+            ])],
+        );
+        assert_eq!(v2(&aff), vec!["1", "5"]);
     }
 
     #[test]

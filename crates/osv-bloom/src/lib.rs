@@ -56,7 +56,9 @@ pub const MAGIC: &[u8; 4] = b"OSVB";
 pub const FORMAT_VERSION_V1: u32 = 1;
 /// Exact-version keys for explicitly listed versions, buckets for ranges.
 pub const FORMAT_VERSION_V2: u32 = 2;
-/// The newest format this crate builds and reads.
+/// The newest format this crate builds and reads. `Bloom::new` and
+/// `Bloom::try_new` still build v1; pass this to
+/// `Bloom::try_new_with_format` for v2.
 pub const FORMAT_VERSION: u32 = FORMAT_VERSION_V2;
 pub const HEADER_LEN: usize = 64;
 
@@ -128,14 +130,20 @@ impl Bloom {
 
     /// Fallible constructor: returns a structured error on bad input
     /// instead of panicking. Use this when params come from
-    /// configuration files or untrusted callers. Builds the newest
-    /// format, [`FORMAT_VERSION`].
+    /// configuration files or untrusted callers. Builds format v1, as
+    /// it always has, so a producer only writes v2 when it asks for it
+    /// with [`Bloom::try_new_with_format`].
     pub fn try_new(
         expected_entries: u64,
         false_positive_rate: f64,
         seed: [u8; 32],
     ) -> Result<Self, BuildError> {
-        Self::try_new_with_format(FORMAT_VERSION, expected_entries, false_positive_rate, seed)
+        Self::try_new_with_format(
+            FORMAT_VERSION_V1,
+            expected_entries,
+            false_positive_rate,
+            seed,
+        )
     }
 
     /// Like [`Bloom::try_new`], for a chosen format version. The format
@@ -624,7 +632,8 @@ mod tests {
     /// encoding.
     #[test]
     fn encoded_v2_output_is_pinned_for_default_seed() {
-        let mut b = Bloom::new(1_000, 0.001, default_seed());
+        let mut b =
+            Bloom::try_new_with_format(FORMAT_VERSION_V2, 1_000, 0.001, default_seed()).unwrap();
         assert_eq!(b.format_version(), FORMAT_VERSION_V2);
         b.insert("evil-pkg", &exact_key(1, 2, 3, ""));
         b.insert("@scope/pkg", &exact_key(0, 3, 0, "beta.1"));
@@ -651,6 +660,14 @@ mod tests {
     }
 
     #[test]
+    fn new_still_builds_v1() {
+        assert_eq!(
+            Bloom::new(10, 0.01, seed()).format_version(),
+            FORMAT_VERSION_V1
+        );
+    }
+
+    #[test]
     fn try_new_rejects_unknown_format_version() {
         assert!(matches!(
             Bloom::try_new_with_format(3, 10, 0.01, seed()),
@@ -666,7 +683,8 @@ mod tests {
 
     #[test]
     fn contains_version_on_v2_hits_only_the_listed_version() {
-        let mut b = Bloom::new(1_000, 0.001, default_seed());
+        let mut b =
+            Bloom::try_new_with_format(FORMAT_VERSION_V2, 1_000, 0.001, default_seed()).unwrap();
         b.insert("debug", &exact_key(4, 4, 2, ""));
         assert!(b.contains_version("debug", 4, 4, 2, ""));
         assert!(!b.contains_version("debug", 4, 4, 3, ""));
@@ -675,7 +693,8 @@ mod tests {
 
     #[test]
     fn contains_version_on_v2_hits_bucket_and_wildcard_keys() {
-        let mut b = Bloom::new(1_000, 0.001, default_seed());
+        let mut b =
+            Bloom::try_new_with_format(FORMAT_VERSION_V2, 1_000, 0.001, default_seed()).unwrap();
         b.insert("range-pkg", &bucket(1, 0));
         b.insert("zero-pkg", &bucket(0, 3));
         b.insert("wild-pkg", WILDCARD_BUCKET);
