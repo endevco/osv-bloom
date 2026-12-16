@@ -1,16 +1,27 @@
 //! Wire format and bloom-filter implementation for `osv-bloom`.
 //!
-//! The filter stores a set of `(npm package name, semver major bucket)`
-//! pairs drawn from OSV `MAL-*` advisories. Consumers probe it during
+//! The filter stores a set of `(npm package name, key)` pairs drawn
+//! from OSV `MAL-*` advisories. Consumers probe it during
 //! lockfile-driven installs to skip the live-API hit for the >99% of
 //! installs that touch nothing flagged.
+//!
+//! Two formats share one wire layout and differ only in which keys the
+//! builder inserts (and so which keys a reader has to probe):
+//!
+//! - **v1**: every advisory is keyed by semver bucket (`"1"`, `"0.3"`)
+//!   or the wildcard `"*"`. A reader probes the bucket and the wildcard.
+//! - **v2**: a version an advisory lists explicitly is keyed by that
+//!   exact version (`"=1.2.3"`), so later clean releases of a
+//!   once-compromised package stop hitting. Ranges still use buckets or
+//!   the wildcard. A reader probes the exact key, the bucket and the
+//!   wildcard; [`Bloom::contains_version`] does this for either format.
 //!
 //! Wire format (little-endian, 64-byte header + bitset):
 //!
 //! ```text
 //! offset  size  field
 //! 0       4     magic = b"OSVB"
-//! 4       4     format_version (u32) = 1
+//! 4       4     format_version (u32) = 1 or 2
 //! 8       8     m  (u64) — bit count
 //! 16      4     k  (u32) — hash count
 //! 20      4     n  (u32) — entries inserted
@@ -25,19 +36,31 @@
 //! hashing). All intermediate arithmetic uses `wrapping_*` and is sound
 //! under any `u64` value of `h1`/`h2`; the `% m` reduction afterwards
 //! pins the result inside the bitset. The 0x00 separator is unambiguous
-//! because bucket strings never contain a 0x00 byte (they are digits,
-//! `.`, or `*`).
+//! because key strings never contain a 0x00 byte (they are digits, `.`,
+//! `*`, `=`, `-`, or the ASCII alphanumerics of a semver prerelease).
 //!
-//! Bucket encoding for a parsed semver:
+//! Key encoding for a parsed semver:
 //! - `major >= 1` → `"<major>"` (e.g. `"3"` for `3.7.1`)
 //! - `major == 0` → `"0.<minor>"` (e.g. `"0.3"` for `0.3.7`, since pre-1.0
 //!   semver treats every minor as breaking)
 //! - wildcard → `"*"` (advisory covers all versions or range is unbounded)
+//! - v2 only, exact version → `"=<major>.<minor>.<patch>[-<prerelease>]"`
+//!   (e.g. `"=4.4.2"`, `"=1.0.0-beta.1"`). Build metadata is dropped, as
+//!   npm drops it from published versions. See [`exact_key`].
 
 #![forbid(unsafe_code)]
 
 pub const MAGIC: &[u8; 4] = b"OSVB";
-pub const FORMAT_VERSION: u32 = 1;
+/// Bucket-only keys. Still published, so readers that only know v1
+/// keep working.
+pub const FORMAT_VERSION_V1: u32 = 1;
+/// Exact-version keys for explicitly listed versions, buckets for ranges.
+pub const FORMAT_VERSION_V2: u32 = 2;
+/// The format `Bloom::new` and `Bloom::try_new` build. Stays 1 so code
+/// that labels those filters with it keeps labelling them correctly;
+/// build v2 with `Bloom::try_new_with_format(FORMAT_VERSION_V2, ..)`
+/// and label it with `Bloom::format_version`.
+pub const FORMAT_VERSION: u32 = FORMAT_VERSION_V1;
 pub const HEADER_LEN: usize = 64;
 
 /// Maximum `k` accepted by `decode`. Build path clamps to 32; decode
@@ -56,6 +79,8 @@ pub const MAX_M: u64 = 1 << 30;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum BuildError {
+    #[error("unsupported format version {0}")]
+    UnsupportedVersion(u32),
     #[error("false_positive_rate must be a finite probability in (0, 1), got {0}")]
     InvalidFpr(f64),
     #[error("computed m={got} bits exceeds MAX_M={MAX_M}; reduce expected_entries or raise fpr")]
@@ -69,7 +94,7 @@ pub enum DecodeError {
     TooShort,
     #[error("bad magic: expected b\"OSVB\"")]
     BadMagic,
-    #[error("unsupported format version {0}, this build understands {FORMAT_VERSION}")]
+    #[error("unsupported format version {0}, this build understands 1 and 2")]
     UnsupportedVersion(u32),
     #[error("declared bit count m={m} requires {needed} bitset bytes, only {got} present")]
     TruncatedBitset { m: u64, needed: usize, got: usize },
@@ -86,6 +111,7 @@ pub enum DecodeError {
 /// Owned, decoded filter — used for probing.
 #[derive(Clone)]
 pub struct Bloom {
+    format_version: u32,
     m: u64,
     k: u32,
     n: u32,
@@ -105,12 +131,34 @@ impl Bloom {
 
     /// Fallible constructor: returns a structured error on bad input
     /// instead of panicking. Use this when params come from
-    /// configuration files or untrusted callers.
+    /// configuration files or untrusted callers. Builds format v1, as
+    /// it always has, so a producer only writes v2 when it asks for it
+    /// with [`Bloom::try_new_with_format`].
     pub fn try_new(
         expected_entries: u64,
         false_positive_rate: f64,
         seed: [u8; 32],
     ) -> Result<Self, BuildError> {
+        Self::try_new_with_format(
+            FORMAT_VERSION_V1,
+            expected_entries,
+            false_positive_rate,
+            seed,
+        )
+    }
+
+    /// Like [`Bloom::try_new`], for a chosen format version. The format
+    /// only changes the header field and how [`Bloom::contains_version`]
+    /// probes; the caller decides which keys to insert.
+    pub fn try_new_with_format(
+        format_version: u32,
+        expected_entries: u64,
+        false_positive_rate: f64,
+        seed: [u8; 32],
+    ) -> Result<Self, BuildError> {
+        if !is_supported_version(format_version) {
+            return Err(BuildError::UnsupportedVersion(format_version));
+        }
         if !(false_positive_rate.is_finite()
             && false_positive_rate > 0.0
             && false_positive_rate < 1.0)
@@ -127,6 +175,7 @@ impl Bloom {
         let k = ((m as f64 / n) * std::f64::consts::LN_2).round() as u32;
         let k = k.clamp(1, MAX_K);
         Ok(Self {
+            format_version,
             m,
             k,
             n: 0,
@@ -140,6 +189,9 @@ impl Bloom {
         self.built_at = built_at_unix_seconds;
     }
 
+    pub fn format_version(&self) -> u32 {
+        self.format_version
+    }
     pub fn m(&self) -> u64 {
         self.m
     }
@@ -186,14 +238,37 @@ impl Bloom {
         }
     }
 
+    /// `true` if `name@major.minor.patch[-pre]` *may* be named by an
+    /// advisory, `false` if definitely not. Probes every key that can
+    /// cover the version in this filter's format: the exact key (v2
+    /// only), the bucket, and the wildcard. Pass `pre = ""` for a
+    /// release version.
+    #[must_use = "the probe result is the only output of `contains_version`"]
+    pub fn contains_version(
+        &self,
+        name: &str,
+        major: u64,
+        minor: u64,
+        patch: u64,
+        pre: &str,
+    ) -> bool {
+        (self.format_version >= FORMAT_VERSION_V2
+            && self.contains(name, &exact_key(major, minor, patch, pre)))
+            || self.contains(name, &bucket(major, minor))
+            || self.contains(name, WILDCARD_BUCKET)
+    }
+
     /// `true` if the pair *may* be present, `false` if definitely absent.
     ///
-    /// Callers should ALSO probe `WILDCARD_BUCKET` for the same `name`:
-    /// some advisories cover all versions of a package and are inserted
-    /// under `"*"` rather than a specific bucket. A typical probe is
+    /// This probes one key. Prefer [`Bloom::contains_version`], which
+    /// probes every key that can cover a version. A hand-rolled probe
+    /// must ALSO check `WILDCARD_BUCKET` for the same `name` (some
+    /// advisories cover all versions of a package and are inserted under
+    /// `"*"`), and on v2 the [`exact_key`] too:
     ///
     /// ```ignore
-    /// bloom.contains(name, &bucket(major, minor))
+    /// bloom.contains(name, &exact_key(major, minor, patch, pre))
+    ///     || bloom.contains(name, &bucket(major, minor))
     ///     || bloom.contains(name, WILDCARD_BUCKET)
     /// ```
     #[must_use = "the probe result is the only output of `contains`"]
@@ -227,7 +302,7 @@ impl Bloom {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.byte_len());
         out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.format_version.to_le_bytes());
         out.extend_from_slice(&self.m.to_le_bytes());
         out.extend_from_slice(&self.k.to_le_bytes());
         out.extend_from_slice(&self.n.to_le_bytes());
@@ -247,7 +322,7 @@ impl Bloom {
         }
         let header_field = "header slice is exactly the declared size";
         let format_version = u32::from_le_bytes(bytes[4..8].try_into().expect(header_field));
-        if format_version != FORMAT_VERSION {
+        if !is_supported_version(format_version) {
             return Err(DecodeError::UnsupportedVersion(format_version));
         }
         let m = u64::from_le_bytes(bytes[8..16].try_into().expect(header_field));
@@ -279,6 +354,7 @@ impl Bloom {
             .to_vec()
             .into_boxed_slice();
         Ok(Self {
+            format_version,
             m,
             k,
             n,
@@ -303,7 +379,26 @@ pub fn bucket(major: u64, minor: u64) -> String {
 
 pub const WILDCARD_BUCKET: &str = "*";
 
-/// Deterministic seed shared by every v1 filter. The bloom seed is
+/// Encode a version as the v2 exact key: `"=<major>.<minor>.<patch>"`,
+/// plus `"-<pre>"` when `pre` is not empty. `pre` is the prerelease as
+/// it appears in the version (`"beta.1"` for `1.0.0-beta.1`), with no
+/// leading `-` and no build metadata.
+///
+/// The `=` prefix keeps exact keys apart from bucket keys, which never
+/// start with `=`.
+pub fn exact_key(major: u64, minor: u64, patch: u64, pre: &str) -> String {
+    if pre.is_empty() {
+        format!("={major}.{minor}.{patch}")
+    } else {
+        format!("={major}.{minor}.{patch}-{pre}")
+    }
+}
+
+fn is_supported_version(format_version: u32) -> bool {
+    matches!(format_version, FORMAT_VERSION_V1 | FORMAT_VERSION_V2)
+}
+
+/// Deterministic seed shared by every v1 and v2 filter. The bloom seed is
 /// part of the format contract — changing it invalidates every
 /// previously-cached client until they refetch. If you need a
 /// different seed, bump `FORMAT_VERSION`.
@@ -417,10 +512,10 @@ mod tests {
     #[test]
     fn decode_rejects_bad_format_version() {
         let mut bytes = Bloom::new(10, 0.01, seed()).encode();
-        bytes[4..8].copy_from_slice(&2u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&3u32.to_le_bytes());
         assert!(matches!(
             Bloom::decode(&bytes),
-            Err(DecodeError::UnsupportedVersion(2))
+            Err(DecodeError::UnsupportedVersion(3))
         ));
     }
 
@@ -488,7 +583,8 @@ mod tests {
     /// value below.
     #[test]
     fn encoded_output_is_pinned_for_default_seed() {
-        let mut b = Bloom::new(1_000, 0.001, default_seed());
+        let mut b =
+            Bloom::try_new_with_format(FORMAT_VERSION_V1, 1_000, 0.001, default_seed()).unwrap();
         b.insert("evil-pkg", "1");
         b.insert("@scope/pkg", "0.3");
         b.insert("wildcard-pkg", WILDCARD_BUCKET);
@@ -530,6 +626,95 @@ mod tests {
             observed < target * 2.0,
             "observed FPR {observed} exceeded 2x target {target}"
         );
+    }
+
+    /// Pin the v2 output the same way. Only the header's version field
+    /// differs from v1 for the bucket keys; the exact key pins the `=`
+    /// encoding.
+    #[test]
+    fn encoded_v2_output_is_pinned_for_default_seed() {
+        let mut b =
+            Bloom::try_new_with_format(FORMAT_VERSION_V2, 1_000, 0.001, default_seed()).unwrap();
+        assert_eq!(b.format_version(), FORMAT_VERSION_V2);
+        b.insert("evil-pkg", &exact_key(1, 2, 3, ""));
+        b.insert("@scope/pkg", &exact_key(0, 3, 0, "beta.1"));
+        b.insert("range-pkg", "2");
+        b.insert("wildcard-pkg", WILDCARD_BUCKET);
+        let digest = blake3::hash(&b.encode()).to_hex();
+        let expected = "7e0f0f596eb6d9802abcb53d3a2c51c82c633a1b8ad338c4839a33335fd538b5";
+        assert_eq!(
+            digest.as_str(),
+            expected,
+            "wire-format output changed. \
+             If intentional, bump FORMAT_VERSION and update this digest.",
+        );
+    }
+
+    #[test]
+    fn decode_keeps_the_format_version() {
+        for version in [FORMAT_VERSION_V1, FORMAT_VERSION_V2] {
+            let bytes = Bloom::try_new_with_format(version, 10, 0.01, seed())
+                .unwrap()
+                .encode();
+            assert_eq!(Bloom::decode(&bytes).unwrap().format_version(), version);
+        }
+    }
+
+    #[test]
+    fn new_still_builds_v1() {
+        assert_eq!(
+            Bloom::new(10, 0.01, seed()).format_version(),
+            FORMAT_VERSION_V1
+        );
+    }
+
+    #[test]
+    fn try_new_rejects_unknown_format_version() {
+        assert!(matches!(
+            Bloom::try_new_with_format(3, 10, 0.01, seed()),
+            Err(BuildError::UnsupportedVersion(3))
+        ));
+    }
+
+    #[test]
+    fn exact_key_encodes_release_and_prerelease() {
+        assert_eq!(exact_key(4, 4, 2, ""), "=4.4.2");
+        assert_eq!(exact_key(0, 18, 5, "beta.1"), "=0.18.5-beta.1");
+    }
+
+    #[test]
+    fn contains_version_on_v2_hits_only_the_listed_version() {
+        let mut b =
+            Bloom::try_new_with_format(FORMAT_VERSION_V2, 1_000, 0.001, default_seed()).unwrap();
+        b.insert("debug", &exact_key(4, 4, 2, ""));
+        assert!(b.contains_version("debug", 4, 4, 2, ""));
+        assert!(!b.contains_version("debug", 4, 4, 3, ""));
+        assert!(!b.contains_version("debug", 4, 4, 2, "beta"));
+    }
+
+    #[test]
+    fn contains_version_on_v2_hits_bucket_and_wildcard_keys() {
+        let mut b =
+            Bloom::try_new_with_format(FORMAT_VERSION_V2, 1_000, 0.001, default_seed()).unwrap();
+        b.insert("range-pkg", &bucket(1, 0));
+        b.insert("zero-pkg", &bucket(0, 3));
+        b.insert("wild-pkg", WILDCARD_BUCKET);
+        assert!(b.contains_version("range-pkg", 1, 9, 9, ""));
+        assert!(b.contains_version("zero-pkg", 0, 3, 7, "rc.1"));
+        assert!(b.contains_version("wild-pkg", 12, 0, 0, ""));
+        assert!(!b.contains_version("range-pkg", 2, 0, 0, ""));
+    }
+
+    #[test]
+    fn contains_version_on_v1_ignores_exact_keys() {
+        // A v1 filter never holds exact keys, so a v1 reader must not
+        // treat one as a hit even if it happens to be present.
+        let mut b =
+            Bloom::try_new_with_format(FORMAT_VERSION_V1, 1_000, 0.001, default_seed()).unwrap();
+        b.insert("debug", &exact_key(4, 4, 2, ""));
+        assert!(!b.contains_version("debug", 4, 4, 2, ""));
+        b.insert("debug", &bucket(4, 4));
+        assert!(b.contains_version("debug", 4, 4, 3, ""));
     }
 
     #[test]
