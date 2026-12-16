@@ -88,17 +88,20 @@ jobs:
       # it transitively references `actions/upload-artifact@v4` without
       # a SHA pin we can vouch for; this hand-rolled path uses only
       # git itself.
+      #
+      # Stage from `_site/` as the work tree so only the built files are
+      # committed. Staging the checkout itself also published the
+      # untracked cargo `target/` cache, since the orphan branch has no
+      # `.gitignore` to exclude it.
       - name: Deploy to gh-pages
         run: |
           set -euo pipefail
           git config user.name 'osv-bloom-bot[bot]'
           git config user.email 'osv-bloom-bot@users.noreply.github.com'
-          mv _site /tmp/_site
           git checkout --orphan gh-pages
-          git rm -rf . >/dev/null
-          mv /tmp/_site/* /tmp/_site/.[!.]* .
-          git add -A
-          set_digest=$(jq -r .set_digest_sha256 manifest.json | cut -c1-12)
-          entry_count=$(jq -r .entry_count manifest.json)
+          git rm -r -q --cached .
+          git --work-tree=_site add -A
+          set_digest=$(jq -r .set_digest_sha256 _site/manifest.json | cut -c1-12)
+          entry_count=$(jq -r .entry_count _site/manifest.json)
           git commit -m "deploy: filter (${entry_count} entries, set@${set_digest})"
           git push -f origin gh-pages
