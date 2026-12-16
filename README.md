@@ -2,7 +2,7 @@
 
 A small, cron-refreshed bloom filter of `(npm package name, version key)` pairs drawn from OSV `MAL-*` advisories — the malicious-package archive at <https://osv-vulnerabilities.storage.googleapis.com/npm/all.zip>.
 
-Built so package managers (initially [aube](https://github.com/endevco/aube)) can probe every lockfile entry on every install for ~free, then escalate to OSV's live `/v1/querybatch` only on a bloom hit. False-positive rate is `0.1%`, so a typical lockfile of ~1000 packages will trigger zero or one live-API call per install in steady state.
+Built so package managers (initially [aube](https://github.com/endevco/aube)) can probe every lockfile entry on every install for ~free, then escalate to OSV's live `/v1/querybatch` only on a bloom hit. The v2 filter flags about `0.03%` of packages falsely, so a typical lockfile of ~1000 packages usually triggers no live-API call unless it contains a version an advisory covers.
 
 ## Consume
 
@@ -141,16 +141,16 @@ For a given input set the bitset bytes are byte-identical across runs (constant 
 
 ## Sizing
 
-Both formats target a `0.1%` false-positive rate per probed key. At the OSV state of 2026-12-16 (225,783 MAL-* advisories):
+At the OSV state of 2026-12-16 (225,783 MAL-* advisories):
 
-| format | entries | `m` | `k` | size |
-|--------|---------|-----|-----|------|
-| v1 | 231,831 | 3.33M bits | 10 | 416,711 bytes |
-| v2 | 267,359 | 3.84M bits | 10 | 480,562 bytes |
+| format | entries | target FPR per key | `m` | `k` | size |
+|--------|---------|--------------------|-----|-----|------|
+| v1 | 231,831 | 0.1% | 3.33M bits | 10 | 416,711 bytes |
+| v2 | 267,359 | 0.01% | 5.13M bits | 13 | 640,727 bytes |
 
-v2 has more entries because a package with several listed versions gets one exact key per version instead of one bucket. A v2 reader probes three keys per package instead of two, so its per-package false-positive rate is about `0.3%` against `0.2%` for v1; in exchange, clean releases of once-compromised packages (`debug`, `chalk`, `axios`, ...) stop hitting at all.
+v2 has more entries because a package with several listed versions gets one exact key per version instead of one bucket. It also targets a 10x lower false-positive rate per key: a v2 reader probes three keys per package instead of two, and once clean releases of once-compromised packages stop hitting, false positives are most of what a reader still escalates to the live API. Measured over 1,000,000 synthetic package names, v1 flags 0.196% of packages and v2 0.030%.
 
-Size grows linearly with entry count. Headroom is fine — even a 1M-entry world is ~1.8 MB.
+Size grows linearly with entry count. Headroom is fine — even a 1M-entry v2 world is ~2.4 MB.
 
 ## Build locally
 

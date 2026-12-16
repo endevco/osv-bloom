@@ -25,11 +25,16 @@ use sha2::{Digest, Sha256};
 
 const OSV_NPM_ZIP_URL: &str = "https://osv-vulnerabilities.storage.googleapis.com/npm/all.zip";
 
-/// Target false-positive rate per probed key, for both formats. At the
-/// current OSV deployment (~216k v1 entries) this produces ~3.1M bits /
-/// ~380 KB; 10x headroom (~2M entries) would be ~3.6 MB — well under
-/// any size budget.
-const TARGET_FPR: f64 = 0.001;
+/// v1 target false-positive rate per probed key. At ~232k entries
+/// this produces ~3.3M bits / ~417 KB.
+const TARGET_FPR_V1: f64 = 0.001;
+
+/// v2 target false-positive rate per probed key. Tighter than v1: a
+/// reader probes three keys per package instead of two, and once clean
+/// releases stop hitting, false positives are most of what a reader
+/// still sends to the live API, each a round trip an install waits on.
+/// At ~267k entries this produces ~5.1M bits / ~640 KB.
+const TARGET_FPR_V2: f64 = 0.0001;
 
 /// A bounded range that spans more buckets than this is keyed by the
 /// wildcard instead. Real MAL ranges span one or two buckets.
@@ -163,12 +168,14 @@ fn main() -> Result<()> {
     let outputs = [
         (
             FORMAT_VERSION_V1,
+            TARGET_FPR_V1,
             &stats.entries_v1,
             "filter.bin",
             "manifest.json",
         ),
         (
             FORMAT_VERSION_V2,
+            TARGET_FPR_V2,
             &stats.entries_v2,
             "filter-v2.bin",
             "manifest-v2.json",
@@ -176,7 +183,7 @@ fn main() -> Result<()> {
     ];
     // Check every set before writing any file, so a bad dump never
     // leaves one format updated and the other stale.
-    for (format_version, entries, _, _) in &outputs {
+    for (format_version, _, entries, _, _) in &outputs {
         if entries.len() < MIN_ENTRIES {
             bail!(
                 "refusing to deploy: only {} v{format_version} entries (MIN_ENTRIES={}). \
@@ -186,11 +193,11 @@ fn main() -> Result<()> {
             );
         }
     }
-    for (format_version, entries, filter_name, manifest_name) in outputs {
+    for (format_version, target_fpr, entries, filter_name, manifest_name) in outputs {
         let mut bloom = Bloom::try_new_with_format(
             format_version,
             entries.len() as u64,
-            TARGET_FPR,
+            target_fpr,
             default_seed(),
         )?;
         bloom.set_built_at(built_at);
@@ -209,7 +216,7 @@ fn main() -> Result<()> {
             bloom_byte_len: filter_bytes.len(),
             set_digest_sha256: sha256_hex_of_sorted(entries),
             filter_sha256: sha256_hex(&filter_bytes),
-            target_fpr: TARGET_FPR,
+            target_fpr,
             source_url: args.osv_url.clone(),
             newest_mal_modified: stats.newest_mal_modified.clone(),
         };
@@ -842,7 +849,7 @@ mod tests {
             affected("wild", &[], vec![range(&[("introduced", "0")])]),
         ];
         let mut bloom =
-            Bloom::try_new_with_format(FORMAT_VERSION_V2, 1_000, TARGET_FPR, default_seed())
+            Bloom::try_new_with_format(FORMAT_VERSION_V2, 1_000, TARGET_FPR_V2, default_seed())
                 .unwrap();
         for aff in &advisories {
             for key in keys_v2(aff) {
