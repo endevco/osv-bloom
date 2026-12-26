@@ -1,0 +1,15 @@
+{
+  "format_version": 2,
+  "built_at_unix": 1798295522,
+  "built_at_rfc3339": "2026-12-26T14:32:02Z",
+  "entry_count": 268957,
+  "advisory_count": 226079,
+  "bloom_m_bits": 5155944,
+  "bloom_k_hashes": 13,
+  "bloom_byte_len": 644557,
+  "set_digest_sha256": "922e9c9e4307317d8403bcacb4a46fa58f4cf937b1652c7609522963a13ea016",
+  "filter_sha256": "446e6da4dbd2d4d022a681bbcb82d1632f9f1289137036e23f485e5476eda3cf",
+  "target_fpr": 0.0001,
+  "source_url": "https://osv-vulnerabilities.storage.googleapis.com/npm/all.zip",
+  "newest_mal_modified": "2026-12-26T02:30:04.799784320Z"
+}
