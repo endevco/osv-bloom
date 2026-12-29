@@ -59,12 +59,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "anyhow"
-version = "1.0.102"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
-
-[[package]]
 name = "arbitrary"
 version = "1.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -672,6 +666,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
+name = "jdx-err"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cdf6150648e230cd41f5b18062c9043c4d2ac3eb7e773f83d448a268665c3459"
+dependencies = [
+ "jdx-err-derive",
+]
+
+[[package]]
+name = "jdx-err-derive"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "851098d7d4fc8736059811aef005f0e56b53b0f37686621cdfe6fc3d30e5d271"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
 name = "js-sys"
 version = "0.3.98"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -758,8 +772,8 @@ dependencies = [
 name = "osv-bloom-build"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "clap",
+ "jdx-err",
  "osv-bloom",
  "reqwest",
  "semver",

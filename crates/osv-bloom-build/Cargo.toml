@@ -17,7 +17,7 @@ osv-bloom = { path = "../osv-bloom", version = "0.1.0" }
 serde.workspace = true
 serde_json.workspace = true
 semver.workspace = true
-anyhow = "1"
+jdx-err = { version = "0.1", features = ["cli"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "blocking"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 sha2 = "0.10"

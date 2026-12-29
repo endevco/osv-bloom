@@ -13,10 +13,11 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
+use jdx_err::{Context, Mode, PanicHook, Renderer, Result, bail, err};
 use osv_bloom::{
     Bloom, FORMAT_VERSION_V1, FORMAT_VERSION_V2, WILDCARD_BUCKET, bucket, default_seed, exact_key,
 };
@@ -193,7 +194,20 @@ struct Manifest {
     newest_mal_modified: Option<String>,
 }
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
+    PanicHook::new()
+        .app("osv-bloom-build", env!("CARGO_PKG_VERSION"))
+        .issues_url("https://github.com/endevco/osv-bloom/issues")
+        .install();
+
+    let renderer = Renderer::new()
+        .mode(Mode::Friendly)
+        .footer(format!("Version: {}", env!("CARGO_PKG_VERSION")));
+
+    renderer.handle_exit(run())
+}
+
+fn run() -> Result<()> {
     let args = Args::parse();
     fs::create_dir_all(&args.out_dir)
         .with_context(|| format!("create out dir {}", args.out_dir.display()))?;
@@ -737,7 +751,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().ok_or_else(|| anyhow!("path has no parent"))?;
+    let parent = path.parent().ok_or_else(|| err!("path has no parent"))?;
     let tmp = parent.join(format!(
         ".{}.tmp",
         path.file_name().and_then(|s| s.to_str()).unwrap_or("out")
